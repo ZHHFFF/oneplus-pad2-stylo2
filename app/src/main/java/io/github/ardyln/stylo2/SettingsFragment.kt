@@ -23,6 +23,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
     private val refresh = object : Runnable {
         override fun run() {
             findPreference<Preference>("oppo_session")?.isEnabled = PenService.canEnable
+            findPreference<Preference>(Settings.KEY_TEST_BUZZ)?.isEnabled = PenService.canBuzz
             statusPreference.summary = PenService.status ?: getString(R.string.status_not_running)
             focusPreference.summary = getString(if (FocusService.running) R.string.focus_on else R.string.focus_off)
             bridgePreference.summary = getString(

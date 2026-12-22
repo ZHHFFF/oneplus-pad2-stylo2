@@ -9,8 +9,8 @@
         android:selectable="false" />
 
     <Preference
-        android:key="oppo_session" android:title="OPPO · Enable for this connection"
-        android:summary="Experimental. Subscribes to notifications and sends feedback and presentation settings. Disconnect to reset."
+        android:key="oppo_session" android:title="OPPO · 开启本次连接增强"
+        android:summary="实验功能。先核验真实输入节点，成功后才订阅通知并发送反馈和演示设置。断开后需重新开启。"
         android:persistent="false" />
     <Preference
         android:key="test_buzz"

@@ -4,7 +4,10 @@ import android.system.Os;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
+import android.os.SystemClock;
+import android.system.OsConstants;
+import android.system.StructStat;
+import java.util.concurrent.TimeUnit;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
@@ -51,7 +54,8 @@ public final class PenPointer {
     }
 
     public static void main(String[] args) throws Exception {
-        new PenPointer(new File(args[0])).run();
+        if (args.length != 0 || android.os.Process.myUid() != 0) return;
+        new PenPointer(new File("/data/data/io.github.zhhfff.caihongpen/files")).run();
     }
 
     private void run() throws Exception {
@@ -228,18 +232,35 @@ public final class PenPointer {
         t.start();
     }
 
+    // A passive, one-way status stream over the existing app-private FIFO.
+    // No requests, arbitrary commands or paths are accepted from the app.
     private void writeKeys() {
         while (true) {
-            try (OutputStream out = new FileOutputStream(keysFifo)) {
+            FileDescriptor fd = null;
+            try {
+                fd = Os.open(keysFifo.getPath(), OsConstants.O_WRONLY | OsConstants.O_NOFOLLOW |
+                        OsConstants.O_NONBLOCK | OsConstants.O_CLOEXEC, 0);
+                StructStat info = Os.fstat(fd);
+                if (!OsConstants.S_ISFIFO(info.st_mode) || (info.st_mode & 0077) != 0 ||
+                        info.st_uid != Os.stat(keysFifo.getParent()).st_uid) throw new IOException();
+                long nextSample = 0;
                 while (true) {
-                    out.write((keyLines.take() + "\n").getBytes(StandardCharsets.UTF_8));
-                    out.flush();
+                    long now = SystemClock.elapsedRealtime();
+                    String line;
+                    if (now >= nextSample) {
+                        line = "HID2 " + now + ":" + PenNodes.sample();
+                        nextSample = now + 2000;
+                    } else {
+                        line = keyLines.poll(nextSample - now, TimeUnit.MILLISECONDS);
+                        if (line == null) continue;
+                    }
+                    byte[] bytes = (line + "\n").getBytes(StandardCharsets.US_ASCII);
+                    if (Os.write(fd, bytes, 0, bytes.length) != bytes.length) throw new IOException();
                 }
-            } catch (Exception e) {
-                try {
-                    Thread.sleep(2000);
-                } catch (InterruptedException ignored) {
-                }
+            } catch (Exception ignored) {
+                sleepQuietly(1500);
+            } finally {
+                if (fd != null) try { Os.close(fd); } catch (Exception ignored) {}
             }
         }
     }

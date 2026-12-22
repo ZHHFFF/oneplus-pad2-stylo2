@@ -63,8 +63,7 @@ tool_loop() {
 pointer_loop() {
     while true; do
         if [ -f "$MODDIR/penpointer.jar" ] && [ -d "$FILES" ]; then
-            CLASSPATH="$MODDIR/penpointer.jar" app_process /system/bin io.github.ardyln.stylo2.helper.PenPointer \
-                "$FILES" >/dev/null 2>&1
+            CLASSPATH="$MODDIR/penpointer.jar" app_process /system/bin io.github.ardyln.stylo2.helper.PenPointer >/dev/null 2>&1
         fi
         sleep 3
     done

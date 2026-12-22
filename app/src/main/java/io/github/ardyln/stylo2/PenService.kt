@@ -196,6 +196,8 @@ class PenService : Service() {
     }
 
     private fun resetConnectionState() {
+        handler.removeCallbacks(hidTimeout)
+        hid.clear()
         handler.removeCallbacks(reconnect)
         handler.removeCallbacks(discoveryTimeout)
         handler.removeCallbacks(singleTap)
@@ -235,13 +237,21 @@ class PenService : Service() {
     private val discoveryTimeout = Runnable { fail() }
 
     private fun fail() {
+        val failedStage = when {
+            pending is BluetoothGattDescriptor -> "通知订阅失败"
+            pending != null && !ready -> "电量读取失败"
+            ready -> "连接或指令请求失败"
+            else -> "连接或 GATT 布局校验失败"
+        }
         disconnect()
-        setStatus(getString(R.string.status_unsupported))
+        setStatus(if (oppo) "OPPO · 已停止 · $failedStage · 重新连接后再试"
+            else getString(R.string.status_unsupported))
     }
 
     private fun current(g: BluetoothGatt): Boolean =
         g === gatt && g.device.bondState == BluetoothDevice.BOND_BONDED &&
-            if (oppo) g.device.name == PenPolicy.OPPO
+            if (oppo) g.device.name == PenPolicy.OPPO &&
+                (com == null || hid.valid(g, SystemClock.elapsedRealtime()))
             else g.device.name?.startsWith(PenProtocol.NAME_PREFIX) == true
 
     private fun complete(g: BluetoothGatt, target: Any, st: Int) {
@@ -261,7 +271,7 @@ class PenService : Service() {
                     // Fresh GATT identity prevents stale callbacks crossing sessions.
                     handler.postDelayed(reconnect, 5000)
                 } else if (!current(g) || st != BluetoothGatt.GATT_SUCCESS) fail()
-                else if (state == BluetoothProfile.STATE_CONNECTED && !discovering && !eligible && com == null) {
+                else if (state == BluetoothProfile.STATE_CONNECTED && !discovering && !eligible && !hid.active() && com == null) {
                     discovering = true
                     setStatus(getString(R.string.status_connecting))
                     handler.postDelayed(discoveryTimeout, 15000)
@@ -293,7 +303,7 @@ class PenService : Service() {
                 if (!unique || !PenPolicy.compatible(attrs)) return@post fail()
                 if (oppo) {
                     eligible = true
-                    setStatus("OPPO Pencil 2 Pro · read only · GATT layout matched")
+                    setStatus("OPPO · 只读 · GATT 已匹配 · 点击开启本次增强")
                 } else activate(g)
             }
         }
@@ -336,19 +346,64 @@ class PenService : Service() {
 
     private val reconnect = Runnable { connect() }
 
-    private fun activate(g: BluetoothGatt) {
-        if (!current(g)) return fail()
-        if (oppo) {
-            if (!eligible) return
-            val inputs = android.view.InputDevice.getDeviceIds().asList().mapNotNull { android.view.InputDevice.getDevice(it) }
-            if (!listOf("Mouse", "Keyboard").all { role ->
-                    inputs.count { !it.isVirtual && it.name == "${PenPolicy.OPPO} $role" &&
-                        it.vendorId == 0x22d9 && it.productId == 0x386a } == 1
-                }) {
-                setStatus("OPPO · read only · check both pen HID devices")
-                return
+    private val hid = HidLease()
+    private var androidNodes = ""
+    private val hidTimeout = Runnable {
+        if (hid.active()) rejectHid(if (hid.waiting()) "未收到新版 helper 数据，请确认已重启" else "helper 核验已过期")
+    }
+
+    // Logical Android devices may combine subdevices. These counts are diagnostics only.
+    private fun androidCounts(): String = try {
+        val devices = android.view.InputDevice.getDeviceIds().asList().mapNotNull {
+            android.view.InputDevice.getDevice(it)
+        }.filter { !it.isVirtual && it.vendorId == 0x22d9 && it.productId == 0x386a }
+        val mouse = devices.count { it.name == "OPPO Pencil 2 Pro Mouse" }
+        val keys = devices.count { it.name == "OPPO Pencil 2 Pro Keyboard" }
+        "Android 鼠标 $mouse 键盘 $keys"
+    } catch (_: RuntimeException) {
+        "Android 枚举不可用"
+    }
+
+    private fun requestHid(g: BluetoothGatt) {
+        if (!oppo || !eligible || !current(g)) return
+        eligible = false
+        androidNodes = androidCounts()
+        hid.begin(g, SystemClock.elapsedRealtime())
+        setStatus("OPPO · 只读 · 等待内核核验 · $androidNodes")
+        handler.postDelayed(hidTimeout, 6000)
+    }
+
+    private fun rejectHid(reason: String) {
+        if (com != null) {
+            disconnect()
+            handler.postDelayed(reconnect, 5000)
+        } else {
+            handler.removeCallbacks(hidTimeout)
+            hid.clear()
+            eligible = true
+        }
+        setStatus("OPPO · 只读 · $reason · $androidNodes")
+    }
+
+    private fun onHid(value: String) {
+        val g = gatt ?: return
+        if (!oppo || !hid.active()) return
+        when (val result = hid.sample(g, SystemClock.elapsedRealtime(), value)) {
+            HidLease.Result.IGNORE -> return
+            HidLease.Result.BLOCK -> rejectHid(hid.diagnostic)
+            else -> {
+                handler.removeCallbacks(hidTimeout)
+                handler.postDelayed(hidTimeout, 5500)
+                if (result == HidLease.Result.ACCEPT) {
+                    setStatus("OPPO · ${hid.diagnostic} · 订阅中")
+                    activate(g)
+                }
             }
         }
+    }
+
+    private fun activate(g: BluetoothGatt) {
+        if (!current(g) || (oppo && !hid.valid(g, SystemClock.elapsedRealtime()))) return fail()
         eligible = false
         val cmd = g.getService(PenProtocol.COM_SERVICE) ?: return fail()
         val status = g.getService(PenProtocol.STATUS_SERVICE) ?: return fail()
@@ -457,7 +512,7 @@ class PenService : Service() {
         setStatus(connectedText())
     }
 
-    private fun connectedText(): String = (if (oppo) "OPPO · enhanced · " else "") + when {
+    private fun connectedText(): String = (if (oppo) "OPPO · 增强已开启 · ${hid.diagnostic} · $androidNodes · " else "") + when {
         battery < 0 -> getString(R.string.status_connected)
         onCharger -> getString(R.string.status_battery_charger, battery)
         else -> getString(R.string.status_battery, battery)
@@ -614,7 +669,8 @@ class PenService : Service() {
      * the touch surface near the tip. A short touch counts as a tap and clicks at the pointer.
      */
     private fun onPenKey(key: String, value: String) {
-        if (!ready) return
+        if (key == "HID2") return onHid(value)
+        if (!ready || (oppo && gatt?.let { current(it) } != true)) return
         val now = SystemClock.uptimeMillis()
         val down = value == "DOWN"
         if (key == "REL_WHEEL") {
@@ -765,10 +821,11 @@ class PenService : Service() {
 
         /** Whether the root helper's virtual stylus button is available (for the settings screen). */
         val stylusBridgeReady get() = instance?.bridgeReady() == true
+        val canBuzz get() = instance?.ready == true
         val canEnable get() = instance?.eligible == true
         fun enableSession() {
             val service = instance ?: return
-            if (service.eligible) service.gatt?.let { service.activate(it) }
+            if (service.eligible) service.gatt?.let { service.requestHid(it) }
         }
         private var instance: PenService? = null
 
