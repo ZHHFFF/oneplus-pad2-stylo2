@@ -110,9 +110,9 @@ class StylusBridge(
      * Asks the root pointer helper to take over the pen's HID mouse (presentation mode), so swipes
      * reach the app instead of scrolling directly. See helper/.../PenPointer.java.
      */
-    fun setGrab(on: Boolean) {
+    fun setGrab(on: Boolean, oppo: Boolean = false) {
         try {
-            grabFile.writeText(if (on) "1" else "0")
+            grabFile.writeText(if (!on) "0" else if (oppo) "oppo" else "stylo")
         } catch (e: IOException) {
             Log.w(PenService.TAG, "pen_grab: $e")
         }
@@ -142,10 +142,7 @@ class StylusBridge(
         while (!stopped) {
             try {
                 keysFifo.bufferedReader().use { r ->
-                    while (true) {
-                        val parts = (r.readLine() ?: break).trim().split(Regex("\\s+"))
-                        if (parts.size == 2) onPenKey(parts[0], parts[1])
-                    }
+                    readHelperLines(r, { stopped }, onPenKey)
                 }
             } catch (e: IOException) {
                 Log.w(PenService.TAG, "pen keys pipe: $e")

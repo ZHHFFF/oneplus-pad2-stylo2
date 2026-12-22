@@ -1,3 +1,5 @@
+> **Experimental fork** · [OPPO installation, limits and rollback](docs/OPPO.md). The original documentation below applies to upstream only.
+
 # OnePlus Stylo 2 for the OnePlus Pad 2 on AOSP ROMs
 
 A KernelSU module (Magisk untested) with a small app that brings the OxygenOS features of the OnePlus Stylo 2, and a few more,

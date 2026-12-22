@@ -3,10 +3,10 @@
 # system/), grants what it needs and starts the pen service.
 
 MODDIR=${0%/*}
-PKG=io.github.ardyln.stylo2
-STATE_DIR=/data/adb/pad2_stylo2
+PKG=io.github.zhhfff.caihongpen
+STATE_DIR=/data/adb/caihong_pen_lab
 APK="$MODDIR/Stylo2.apk"
-log() { /system/bin/log -t pad2_stylo2 "$*"; }
+log() { /system/bin/log -t caihong_pen_lab "$*"; }
 
 until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
 until [ "$(getprop sys.user.0.ce_available)" = "true" ]; do sleep 2; done
@@ -24,10 +24,10 @@ install_apk() {
     _out=/data/local/tmp/pad2-pm-$$.out
     _i=0
     until mkdir "$INSTALL_LOCK" 2>/dev/null; do
-        _i=$((_i + 1)); [ $_i -ge 1200 ] && break   # give up waiting after 20 minutes
+        _i=$((_i + 1)); [ $_i -ge 1200 ] && return 1   # give up waiting after 20 minutes
         sleep 1
     done
-    timeout 300 cmd package install -r -g "$1" </dev/null > "$_out" 2>&1
+    timeout 300 cmd package install -r "$1" </dev/null > "$_out" 2>&1
     rmdir "$INSTALL_LOCK" 2>/dev/null
     cat "$_out" 2>/dev/null
     rm -f "$_out"
@@ -44,37 +44,19 @@ app_current() {
 want=$(sha256sum "$APK" | cut -d' ' -f1)
 if ! app_current "$PKG" "$want"; then
     # The package manager can't read files under /data/adb; stage a copy it can read.
-    cp -f "$APK" /data/local/tmp/stylo2.apk && chmod 0644 /data/local/tmp/stylo2.apk
-    out=$(install_apk /data/local/tmp/stylo2.apk)
-    rm -f /data/local/tmp/stylo2.apk
+    cp -f "$APK" /data/local/tmp/caihongpen.apk && chmod 0644 /data/local/tmp/caihongpen.apk
+    out=$(install_apk /data/local/tmp/caihongpen.apk)
+    rm -f /data/local/tmp/caihongpen.apk
     log "install: ${out:-no answer within 5 minutes}"
 fi
 
-# Opening an app from the thumb button is a background activity start; this allows it.
-appops set "$PKG" SYSTEM_ALERT_WINDOW allow
-# Lets the app see which app is in front (notes-app features).
-appops set "$PKG" GET_USAGE_STATS allow
-# Lets the app turn its accessibility service back on: Android turns it off on every update.
-pm grant "$PKG" android.permission.WRITE_SECURE_SETTINGS
+app_current "$PKG" "$want" || exit 1
 # Keeps the pen connection alive in Doze. Undone by uninstall.sh (the app-ops go with the app).
 cmd deviceidle whitelist +"$PKG" >/dev/null 2>&1
 # The service is not exported; the app's boot receiver starts it.
-am broadcast -n "$PKG/.BootReceiver" >/dev/null 2>&1
+am broadcast -n "$PKG/io.github.ardyln.stylo2.BootReceiver" >/dev/null 2>&1
 log "service started"
 
-# Focused-window tracking for the notes-app features (an accessibility service that only reads
-# the focused window's package). Appended to any services already enabled; removed by uninstall.sh.
-SVC="$PKG/$PKG.FocusService"
-cur=$(settings get secure enabled_accessibility_services)
-case ":$cur:" in
-    *":$SVC:"*) ;;
-    *)
-        if [ -z "$cur" ] || [ "$cur" = "null" ]; then new=$SVC; else new="$cur:$SVC"; fi
-        settings put secure enabled_accessibility_services "$new"
-        settings put secure accessibility_enabled 1
-        log "accessibility service enabled"
-        ;;
-esac
-
 # Root helper: virtual input devices, Saber's tool, the pen's presentation keys and its mouse.
+rm -f "/data/data/$PKG/files/pen_grab"
 sh "$MODDIR/stylus-bridge.sh" </dev/null >/dev/null 2>&1 &

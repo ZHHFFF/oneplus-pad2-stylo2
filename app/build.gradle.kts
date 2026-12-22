@@ -9,18 +9,18 @@ android {
     buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "io.github.ardyln.stylo2"
+        applicationId = "io.github.zhhfff.caihongpen"
         minSdk = 31
         // 28: legacy Bluetooth permissions, no runtime BLUETOOTH_CONNECT prompt
         targetSdk = 28
-        versionCode = 26
-        versionName = "0.26"
+        versionCode = 28
+        versionName = "0.26-oppo3"
     }
 
     signingConfigs {
         create("release") {
             // Personal key, kept out of the repo; see tools/build.sh
-            storeFile = file(System.getenv("KEYSTORE") ?: "${System.getProperty("user.home")}/tools/stylo2-release.jks")
+            storeFile = file(System.getenv("KEYSTORE") ?: "${System.getProperty("user.home")}/caihong-pen-lab.jks")
             storePassword = System.getenv("KS_PASS")
             keyAlias = "stylo2"
             keyPassword = System.getenv("KS_PASS")
