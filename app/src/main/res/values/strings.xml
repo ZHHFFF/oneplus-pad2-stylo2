@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Stylo 2</string>
+    <string name="app_name">Caihong Pen Lab</string>
     <string name="channel_status">Pen connection</string>
 
     <string name="status_title">Pen</string>
@@ -11,8 +11,8 @@
     <string name="status_connected">Connected</string>
     <string name="status_battery">Connected · battery %1$d%%</string>
     <string name="status_battery_charger">Connected · battery %1$d%%, on the charger</string>
-    <string name="status_not_paired">No paired OnePlus Stylo 2 found</string>
-    <string name="status_unsupported">The paired pen is not a Stylo 2</string>
+    <string name="status_not_paired">Pair OPPO Pencil 2 Pro or OnePlus Stylo 2 (one pen only)</string>
+    <string name="status_unsupported">GATT unavailable or incompatible · enhancements blocked</string>
 
     <string name="feedback_switch">Vibrate while writing</string>
     <string name="feedback_switch_summary">The pen gives a textured feel while you write, in every app</string>

@@ -22,6 +22,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
         override fun run() {
+            findPreference<Preference>("oppo_session")?.isEnabled = PenService.canEnable
             statusPreference.summary = PenService.status ?: getString(R.string.status_not_running)
             focusPreference.summary = getString(if (FocusService.running) R.string.focus_on else R.string.focus_off)
             bridgePreference.summary = getString(
@@ -60,6 +61,10 @@ class SettingsFragment : PreferenceFragmentCompat() {
         open("debug_log", DebugActivity::class.java)
         open("presets_screen", PresetsActivity::class.java)
 
+        findPreference<Preference>("oppo_session")!!.setOnPreferenceClickListener {
+            PenService.enableSession()
+            true
+        }
         findPreference<Preference>(Settings.KEY_TEST_BUZZ)!!.setOnPreferenceClickListener {
             requireContext().startForegroundService(
                 Intent(requireContext(), PenService::class.java).setAction(PenService.ACTION_BUZZ)

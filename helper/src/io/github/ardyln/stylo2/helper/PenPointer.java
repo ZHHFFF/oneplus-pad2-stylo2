@@ -28,8 +28,8 @@ import java.util.concurrent.LinkedBlockingQueue;
  * device nodes) is picked up; getevent, used for this before, kept reading the removed node.
  */
 public final class PenPointer {
-    private static final String PEN_MOUSE = "OnePlus Stylo 2 Mouse";
-    private static final String PEN_KEYBOARD = "OnePlus Stylo 2 Keyboard";
+    private static final String PEN_MOUSE = "Mouse";
+    private static final String PEN_KEYBOARD = "Keyboard";
     private static final int KEY_F19 = 189, KEY_F20 = 190;
     private static final int EVIOCGRAB = 0x40044590;
     private static final int EV_SYN = 0, EV_KEY = 1, EV_REL = 2;
@@ -61,7 +61,7 @@ public final class PenPointer {
         });
         while (true) {
             String dev = findDevice(PEN_MOUSE);
-            if (dev == null || !wantGrab()) {
+            if (dev == null || grabTarget().isEmpty()) {
                 Thread.sleep(500);
                 continue;
             }
@@ -69,12 +69,12 @@ public final class PenPointer {
         }
     }
 
-    private boolean wantGrab() {
+    private String grabTarget() {
         try {
             byte[] b = java.nio.file.Files.readAllBytes(grabFile.toPath());
-            return new String(b, StandardCharsets.UTF_8).trim().equals("1");
+            return new String(b, StandardCharsets.UTF_8).trim();
         } catch (IOException e) {
-            return false;
+            return "";
         }
     }
 
@@ -96,6 +96,7 @@ public final class PenPointer {
             }
             log("reading keys from " + dev);
             try (FileInputStream in = new FileInputStream(dev)) {
+                if (!dev.equals(findDevice(PEN_KEYBOARD))) continue;
                 while (true) {
                     int n = 0;
                     while (n < EVENT_SIZE) {
@@ -125,7 +126,12 @@ public final class PenPointer {
         }
     }
 
-    private static String findDevice(String wanted) {
+    private static int id(File d, String field) throws IOException {
+        byte[] raw = java.nio.file.Files.readAllBytes(new File(d, "device/id/" + field).toPath());
+        return Integer.parseInt(new String(raw, StandardCharsets.UTF_8).trim(), 16);
+    }
+
+    private String findDevice(String wanted) {
         File[] devices = new File("/sys/class/input").listFiles();
         if (devices == null) return null;
         for (File d : devices) {
@@ -133,8 +139,10 @@ public final class PenPointer {
             try {
                 String name = new String(java.nio.file.Files.readAllBytes(new File(d, "device/name").toPath()),
                         StandardCharsets.UTF_8).trim();
-                if (name.equals(wanted)) return "/dev/input/" + d.getName();
-            } catch (IOException ignored) {
+                if (wanted.equals(PEN_MOUSE) && !grabTarget().equals(name.startsWith("OPPO ") ? "oppo" : "stylo")) continue;
+                if (PenIdentity.matches(name, wanted, id(d, "bustype"), id(d, "vendor"),
+                        id(d, "product"), id(d, "version"))) return "/dev/input/" + d.getName();
+            } catch (IOException | NumberFormatException ignored) {
             }
         }
         return null;
@@ -143,6 +151,7 @@ public final class PenPointer {
     /** Grabs [dev] and forwards its events until the app no longer wants it or the pen disconnects. */
     private void grabWhileWanted(String dev) throws Exception {
         FileInputStream in = new FileInputStream(dev);
+        if (!dev.equals(findDevice(PEN_MOUSE)) || grabTarget().isEmpty()) { in.close(); return; }
         FileDescriptor fd = in.getFD();
         Method ioctl = Os.class.getDeclaredMethod("ioctlInt", FileDescriptor.class, int.class);
         ioctl.setAccessible(true);
@@ -154,7 +163,7 @@ public final class PenPointer {
         }, "pen-mouse");
         reader.setDaemon(true);
         reader.start();
-        while (reader.isAlive() && wantGrab()) Thread.sleep(300);
+        while (reader.isAlive() && dev.equals(findDevice(PEN_MOUSE))) Thread.sleep(300);
         in.close(); // ends the grab; the reader thread stops with an error
         log("released " + dev);
     }

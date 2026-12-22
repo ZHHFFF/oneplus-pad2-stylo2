@@ -9,12 +9,12 @@
 # - runs the pointer helper, which takes over the pen's HID mouse in presentation mode.
 
 MODDIR=${0%/*}
-PKG=io.github.ardyln.stylo2
+PKG=io.github.zhhfff.caihongpen
 FILES=/data/data/$PKG/files
 SABER_PREFS=/data/data/com.adilhanney.saber/shared_prefs/FlutterSharedPreferences.xml
 BB=/data/adb/ksu/bin/busybox
 [ -x "$BB" ] || BB=/data/adb/magisk/busybox
-log() { /system/bin/log -t pad2_stylo2 "$*"; }
+log() { /system/bin/log -t caihong_pen_lab "$*"; }
 
 button_loop() {
     while true; do

@@ -9,6 +9,10 @@
         android:selectable="false" />
 
     <Preference
+        android:key="oppo_session" android:title="OPPO · Enable for this connection"
+        android:summary="Experimental. Subscribes to notifications and sends feedback and presentation settings. Disconnect to reset."
+        android:persistent="false" />
+    <Preference
         android:key="test_buzz"
         android:title="@string/test_buzz_title"
         android:summary="@string/test_buzz_summary"

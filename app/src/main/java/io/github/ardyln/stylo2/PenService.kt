@@ -87,7 +87,7 @@ class PenService : Service() {
 
     private val opTimeout = Runnable {
         Log.w(TAG, "GATT operation timed out")
-        done()
+        fail()
     }
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -122,7 +122,10 @@ class PenService : Service() {
                         }
                         BluetoothAdapter.STATE_ON -> connect()
                     }
-                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> if (gatt == null) connect()
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    if (gatt?.device?.bondState != BluetoothDevice.BOND_BONDED) disconnect()
+                    connect()
+                }
             }
         }
     }
@@ -147,6 +150,7 @@ class PenService : Service() {
             onPenKey = { key, value -> handler.post { onPenKey(key, value) } },
         )
         bridge.start()
+        bridge.setGrab(false)
         FocusService.listener = { handler.post { onForegroundChanged() } }
         handler.post(foregroundPoll)
         connect()
@@ -162,8 +166,8 @@ class PenService : Service() {
         unregisterReceiver(receiver)
         handler.removeCallbacks(foregroundPoll)
         FocusService.listener = null
-        bridge.stop()
         disconnect()
+        bridge.stop()
         status = null
         instance = null
         super.onDestroy()
@@ -180,17 +184,31 @@ class PenService : Service() {
             return
         }
         if (gatt != null) return
-        val pen = adapter.bondedDevices.firstOrNull { it.name?.startsWith(PenProtocol.NAME_PREFIX) == true }
+        val pen = adapter.bondedDevices.singleOrNull { PenPolicy.supported(it.name) }
         if (pen == null) {
             setStatus(getString(R.string.status_not_paired))
             return
         }
         Log.i(TAG, "connecting to the pen (autoConnect)")
         setStatus(getString(R.string.status_waiting))
+        oppo = pen.name == PenPolicy.OPPO
         gatt = pen.connectGatt(this, true, callback, BluetoothDevice.TRANSPORT_LE)
     }
 
     private fun resetConnectionState() {
+        handler.removeCallbacks(reconnect)
+        handler.removeCallbacks(discoveryTimeout)
+        handler.removeCallbacks(singleTap)
+        handler.removeCallbacks(fireGesture)
+        tapCount = 0
+        surfaceDownAt = 0
+        touchDownSince = 0
+        bridge.setGrab(false)
+        if (bridge.pressed) bridge.setPressed(false)
+        discovering = false
+        eligible = false
+        pending = null
+        subscribed = emptyList()
         ready = false
         sentPresentation = null
         lastFeedback = null
@@ -209,86 +227,159 @@ class PenService : Service() {
         gatt = null
     }
 
+    private var discovering = false
+    private var eligible = false
+    private var oppo = false
+    private var pending: Any? = null
+    private var subscribed = emptyList<BluetoothGattCharacteristic>()
+    private val discoveryTimeout = Runnable { fail() }
+
+    private fun fail() {
+        disconnect()
+        setStatus(getString(R.string.status_unsupported))
+    }
+
+    private fun current(g: BluetoothGatt): Boolean =
+        g === gatt && g.device.bondState == BluetoothDevice.BOND_BONDED &&
+            if (oppo) g.device.name == PenPolicy.OPPO
+            else g.device.name?.startsWith(PenProtocol.NAME_PREFIX) == true
+
+    private fun complete(g: BluetoothGatt, target: Any, st: Int) {
+        if (g !== gatt || !busy || target !== pending) return
+        if (!current(g) || st != BluetoothGatt.GATT_SUCCESS) return fail()
+        pending = null
+        done()
+    }
+
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, st: Int, state: Int) {
             handler.post {
-                Log.i(TAG, "connection state=$state status=$st")
-                EventLog.add(
-                    EventLog.Source.PEN, "state=$state status=$st",
-                    if (state == BluetoothProfile.STATE_CONNECTED) "Pen connected" else "Pen disconnected",
-                )
-                if (state == BluetoothProfile.STATE_CONNECTED) {
-                    setStatus(getString(R.string.status_connecting))
-                    g.discoverServices()
-                } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
-                    // autoConnect keeps trying in the background; just reset our state.
-                    resetConnectionState()
+                if (g !== gatt) return@post
+                if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                    disconnect()
                     setStatus(getString(R.string.status_waiting))
+                    // Fresh GATT identity prevents stale callbacks crossing sessions.
+                    handler.postDelayed(reconnect, 5000)
+                } else if (!current(g) || st != BluetoothGatt.GATT_SUCCESS) fail()
+                else if (state == BluetoothProfile.STATE_CONNECTED && !discovering && !eligible && com == null) {
+                    discovering = true
+                    setStatus(getString(R.string.status_connecting))
+                    handler.postDelayed(discoveryTimeout, 15000)
+                    if (!g.discoverServices()) fail()
                 }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, st: Int) {
-            handler.post { onDiscovered(g, st) }
+            handler.post {
+                if (g !== gatt || !discovering) return@post
+                discovering = false
+                handler.removeCallbacks(discoveryTimeout)
+                if (st != BluetoothGatt.GATT_SUCCESS || !current(g)) return@post fail()
+                val attrs = g.services.flatMap { s ->
+                    s.characteristics.map { c ->
+                        if (oppo) {
+                            val info = "service=${s.uuid} characteristic=${c.uuid} properties=${c.properties}"
+                            Log.i(TAG, info)
+                            EventLog.add(EventLog.Source.PEN, info, info)
+                        }
+                        PenPolicy.Attribute(s.uuid, c.uuid, c.properties,
+                            c.descriptors.count { it.uuid == PenProtocol.CCC })
+                    }
+                }
+                val unique = listOf(PenProtocol.COM_SERVICE, PenProtocol.STATUS_SERVICE).all { id ->
+                    g.services.count { it.uuid == id } == 1
+                }
+                if (!unique || !PenPolicy.compatible(attrs)) return@post fail()
+                if (oppo) {
+                    eligible = true
+                    setStatus("OPPO Pencil 2 Pro · read only · GATT layout matched")
+                } else activate(g)
+            }
+        }
+
+        override fun onServiceChanged(g: BluetoothGatt) {
+            handler.post { if (g === gatt) fail() }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, st: Int) {
-            handler.post {
-                if (st != BluetoothGatt.GATT_SUCCESS) Log.w(TAG, "subscribe ${d.characteristic.uuid} status=$st")
-                done()
-            }
+            handler.post { complete(g, d, st) }
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) {
-            handler.post {
-                if (st != BluetoothGatt.GATT_SUCCESS) Log.w(TAG, "write status=$st")
-                done()
-            }
+            handler.post { complete(g, c, st) }
         }
 
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) {
-            val u = c.uuid
-            val v = c.value
+            val v = c.value?.clone()
             handler.post {
-                if (st == BluetoothGatt.GATT_SUCCESS && v != null && v.isNotEmpty()) {
-                    EventLog.add(EventLog.Source.PEN, "read ${PenEvents.shortName(u)} ${v.toHex()}", PenEvents.incoming(u, v))
-                    onValue(u, v)
-                }
-                done()
+                if (g !== gatt || c !== pending || c.uuid != PenProtocol.BATTERY_READ) return@post
+                if (current(g) && st == BluetoothGatt.GATT_SUCCESS && v != null &&
+                    v.size == 1 && v[0].toInt() in 0..100) onValue(c.uuid, v)
+                complete(g, c, st)
             }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            val u = c.uuid
-            val v = c.value ?: return
-            if (v.isEmpty()) return
-            Log.d(TAG, "notify $u ${v.toHex()}")
-            EventLog.add(EventLog.Source.PEN, "${PenEvents.shortName(u)} ${v.toHex()}", PenEvents.incoming(u, v))
-            handler.post { if (u == PenProtocol.BUTTON) onButton() else onValue(u, v) }
+            val v = c.value?.clone() ?: return
+            handler.post {
+                if (!ready || !current(g) || subscribed.none { it === c } || v.size != 1) return@post
+                val value = v[0].toInt()
+                when (c.uuid) {
+                    PenProtocol.BUTTON -> if (value == 1) onButton()
+                    PenProtocol.BATTERY -> if (value in 0..100) onValue(c.uuid, v)
+                    PenProtocol.MAGNET -> if (value == 32 || value == 33) onValue(c.uuid, v)
+                }
+            }
         }
     }
 
-    private fun onDiscovered(g: BluetoothGatt, st: Int) {
-        if (g != gatt) return
-        val comService = g.getService(PenProtocol.COM_SERVICE)
-        val statusService = g.getService(PenProtocol.STATUS_SERVICE)
-        com = comService?.getCharacteristic(PenProtocol.COM_WRITE)
-        val button = statusService?.getCharacteristic(PenProtocol.BUTTON)
-        if (st != BluetoothGatt.GATT_SUCCESS || com == null || button == null) {
-            Log.e(TAG, "unexpected GATT layout (status=$st); is this a Stylo 2?")
-            setStatus(getString(R.string.status_unsupported))
-            return
+    private val reconnect = Runnable { connect() }
+
+    private fun activate(g: BluetoothGatt) {
+        if (!current(g)) return fail()
+        if (oppo) {
+            if (!eligible) return
+            val inputs = android.view.InputDevice.getDeviceIds().asList().mapNotNull { android.view.InputDevice.getDevice(it) }
+            if (!listOf("Mouse", "Keyboard").all { role ->
+                    inputs.count { !it.isVirtual && it.name == "${PenPolicy.OPPO} $role" &&
+                        it.vendorId == 0x22d9 && it.productId == 0x386a } == 1
+                }) {
+                setStatus("OPPO · read only · check both pen HID devices")
+                return
+            }
         }
-        ready = true
-        readyAt = SystemClock.uptimeMillis()
-        subscribe(g, com)
-        subscribe(g, button)
-        subscribe(g, statusService.getCharacteristic(PenProtocol.BATTERY))
-        subscribe(g, statusService.getCharacteristic(PenProtocol.MAGNET))
-        read(g, comService.getCharacteristic(PenProtocol.BATTERY_READ))
-        sendFeedbackSetting()
-        sendPresentation(force = true)
-        setStatus(connectedText())
+        eligible = false
+        val cmd = g.getService(PenProtocol.COM_SERVICE) ?: return fail()
+        val status = g.getService(PenProtocol.STATUS_SERVICE) ?: return fail()
+        val channel = cmd.getCharacteristic(PenProtocol.COM_WRITE) ?: return fail()
+        val level = cmd.getCharacteristic(PenProtocol.BATTERY_READ) ?: return fail()
+        com = channel
+        subscribed = listOf(channel) + listOf(PenProtocol.BUTTON, PenProtocol.BATTERY, PenProtocol.MAGNET)
+            .map { status.getCharacteristic(it) ?: return fail() }
+        for (c in subscribed) {
+            val d = c.getDescriptor(PenProtocol.CCC) ?: return fail()
+            ops.addLast {
+                pending = d
+                d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                if (!current(g) || !g.setCharacteristicNotification(c, true) || !g.writeDescriptor(d)) fail()
+            }
+        }
+        ops.addLast {
+            pending = level
+            if (!current(g) || !g.readCharacteristic(level)) fail()
+        }
+        ops.addLast {
+            if (!current(g)) fail() else {
+                ready = true
+                readyAt = SystemClock.uptimeMillis()
+                sendFeedbackSetting()
+                sendPresentation(force = true)
+                setStatus(connectedText())
+                done()
+            }
+        }
+        next()
     }
 
     /** Presentation mode state, sent on every connection like the stock app does. */
@@ -299,7 +390,7 @@ class PenService : Service() {
         if (!ready) return
         sentPresentation = on
         sentPresentationMode = mode
-        bridge.setGrab(on)
+        bridge.setGrab(on, oppo)
         write(PenProtocol.presentation(on))
         if (on) write(PenProtocol.presentationMode(mode))
     }
@@ -309,20 +400,6 @@ class PenService : Service() {
      * such as Saber is focused so that the double tap there toggles the eraser.
      */
     private fun presentationActive() = settings.presentation && activeApp !in settings.stylusButtonApps
-
-    private fun subscribe(g: BluetoothGatt, c: BluetoothGattCharacteristic?) {
-        val ccc = c?.getDescriptor(PenProtocol.CCC) ?: return
-        queue {
-            g.setCharacteristicNotification(c, true)
-            ccc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            if (!g.writeDescriptor(ccc)) done()
-        }
-    }
-
-    private fun read(g: BluetoothGatt, c: BluetoothGattCharacteristic?) {
-        c ?: return
-        queue { if (!g.readCharacteristic(c)) done() }
-    }
 
     /**
      * Runs the charger actions on a change. The first report of a connection only counts as a
@@ -380,7 +457,7 @@ class PenService : Service() {
         setStatus(connectedText())
     }
 
-    private fun connectedText(): String = when {
+    private fun connectedText(): String = (if (oppo) "OPPO · enhanced · " else "") + when {
         battery < 0 -> getString(R.string.status_connected)
         onCharger -> getString(R.string.status_battery_charger, battery)
         else -> getString(R.string.status_battery, battery)
@@ -433,7 +510,7 @@ class PenService : Service() {
     }
 
     private fun onForegroundChanged() {
-        Log.i(TAG, "active app: $activeApp")
+        if (!ready) return
         EventLog.add(
             EventLog.Source.FOCUS, activeApp ?: "?",
             "Focused app" + when {
@@ -468,7 +545,8 @@ class PenService : Service() {
             EventLog.add(EventLog.Source.PEN, "→ ${value.toHex()}", PenEvents.outgoing(value))
             c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             c.value = value
-            if (!g.writeCharacteristic(c)) done()
+            pending = c
+            if (!current(g) || !PenPolicy.safe(value) || !g.writeCharacteristic(c)) fail()
         }
     }
 
@@ -536,6 +614,7 @@ class PenService : Service() {
      * the touch surface near the tip. A short touch counts as a tap and clicks at the pointer.
      */
     private fun onPenKey(key: String, value: String) {
+        if (!ready) return
         val now = SystemClock.uptimeMillis()
         val down = value == "DOWN"
         if (key == "REL_WHEEL") {
@@ -686,6 +765,11 @@ class PenService : Service() {
 
         /** Whether the root helper's virtual stylus button is available (for the settings screen). */
         val stylusBridgeReady get() = instance?.bridgeReady() == true
+        val canEnable get() = instance?.eligible == true
+        fun enableSession() {
+            val service = instance ?: return
+            if (service.eligible) service.gatt?.let { service.activate(it) }
+        }
         private var instance: PenService? = null
 
         /** Last known state for the settings screen; null while the service isn't running. */
