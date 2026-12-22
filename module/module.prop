@@ -1,6 +1,6 @@
 id=caihong_pen_lab
 name=Caihong Pen Lab (OPPO Pencil 2 Pro + Stylo 2)
-version=0.26-oppo2
-versionCode=27
+version=0.26-oppo3
+versionCode=28
 author=ardy (upstream), Caihong Pen Lab (compatibility fork)
 description=OPPO Pencil 2 Pro read-only discovery with optional session enhancements and Stylo 2 support

@@ -27,6 +27,46 @@ fun main() = with(PenProtocol) {
         check(!PenPolicy.safe(cmd + 0.toByte()))
         check(!PenPolicy.safe(cmd.clone().apply { this[1] = 0 }))
     }
+    for (level in 0..100) {
+        check(batteryDecision(true, byteArrayOf(level.toByte())) == BatteryDecision.USE)
+    }
+    val badLevels = listOf(null, byteArrayOf(), byteArrayOf(101), byteArrayOf(-1), byteArrayOf(1, 2))
+    for (value in badLevels) {
+        check(batteryDecision(true, value) == BatteryDecision.STOP)
+        check(batteryDecision(false, value) == BatteryDecision.SKIP)
+    }
+
+    val test = BuzzObservation()
+    val prefix = byteArrayOf(0x2c, 0x92.toByte(), 1)
+    check(!test.written() && !test.observe(100, prefix))
+    test.start(100)
+    check(!test.observe(99, prefix))
+    check(!test.observe(100, byteArrayOf(0x2c)))
+    check(!test.observe(100, presentation(true)))
+    check(!test.observe(100, prefix.clone().apply { this[2] = 2 }))
+    check(test.observe(100, prefix + byteArrayOf(127, 3)))
+    check(!test.observe(101, prefix))
+    check(test.label().contains("等待 ATT") && test.label().contains("观察到"))
+    check(test.written() && !test.written() && test.label().contains("ATT 写入成功"))
+    test.start(200)
+    check(test.written() && test.label().contains("暂未见"))
+    check(!test.observe(4201, prefix))
+    test.start(500)
+    check(test.written() && test.observe(4500, prefix))
+    test.clear()
+    check(test.label().isEmpty() && !test.observe(4600, prefix))
+    println("Battery range and malformed reads, ATT and bounded reply-prefix observations OK")
+
+    var stopped = false
+    val received = mutableListOf<String>()
+    val lines = "bad\nHID2 one\nHID2 two\nHID2 three\n".reader().buffered()
+    readHelperLines(lines, { stopped }) { k, v -> received.add("$k $v"); stopped = true }
+    check(received == listOf("HID2 one") && lines.readLine() == "HID2 two")
+    var checks = 0
+    readHelperLines("HID2 stale".reader().buffered(), { ++checks > 1 }) { _, _ -> error("late callback") }
+    check(checks == 2)
+    println("Helper stops between lines and discards in-flight reads after stop OK")
+
     val gate = HidLease()
     val g = Any()
     val other = Any()

@@ -147,7 +147,7 @@ class PenService : Service() {
         bridge = StylusBridge(
             this,
             onSaberTool = { tool -> handler.post { onSaberTool(tool) } },
-            onPenKey = { key, value -> handler.post { onPenKey(key, value) } },
+            onPenKey = { key, value -> handler.post { if (instance === this) onPenKey(key, value) } },
         )
         bridge.start()
         bridge.setGrab(false)
@@ -157,7 +157,7 @@ class PenService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_BUZZ) write(PenProtocol.buzz())
+        if (intent?.action == ACTION_BUZZ) write(PenProtocol.buzz(), test = true)
         return START_STICKY
     }
 
@@ -212,6 +212,7 @@ class PenService : Service() {
         pending = null
         subscribed = emptyList()
         ready = false
+        buzzObservation.clear()
         sentPresentation = null
         lastFeedback = null
         com = null
@@ -236,9 +237,14 @@ class PenService : Service() {
     private var subscribed = emptyList<BluetoothGattCharacteristic>()
     private val discoveryTimeout = Runnable { fail() }
 
-    private fun fail() {
-        val failedStage = when {
-            pending is BluetoothGattDescriptor -> "通知订阅失败"
+    private val buzzObservation = BuzzObservation()
+
+    private fun fail(reason: String? = null) {
+        val failedStage = reason ?: when {
+            pending is BluetoothGattDescriptor -> {
+                val index = subscribed.indexOfFirst { it === (pending as BluetoothGattDescriptor).characteristic }
+                if (index >= 0) "通知订阅失败 ${index + 1}/4" else "通知订阅失败"
+            }
             pending != null && !ready -> "电量读取失败"
             ready -> "连接或指令请求失败"
             else -> "连接或 GATT 布局校验失败"
@@ -317,23 +323,50 @@ class PenService : Service() {
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) {
-            handler.post { complete(g, c, st) }
+            handler.post {
+                if (oppo && busy && c === pending && c === com && current(g) &&
+                    st == BluetoothGatt.GATT_SUCCESS) {
+                    if (buzzObservation.written()) setStatus(connectedText())
+                }
+                complete(g, c, st)
+            }
         }
 
-        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) {
-            val v = c.value?.clone()
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) =
+            readBattery(g, c, c.value?.clone(), st)
+
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, st: Int) =
+            readBattery(g, c, value.clone(), st)
+
+        private fun readBattery(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray?, st: Int) {
             handler.post {
-                if (g !== gatt || c !== pending || c.uuid != PenProtocol.BATTERY_READ) return@post
-                if (current(g) && st == BluetoothGatt.GATT_SUCCESS && v != null &&
-                    v.size == 1 && v[0].toInt() in 0..100) onValue(c.uuid, v)
+                if (g !== gatt || !busy || c !== pending || c.uuid != PenProtocol.BATTERY_READ) return@post
+                if (!current(g) || st != BluetoothGatt.GATT_SUCCESS) return@post fail()
+                when (batteryDecision(oppo, v)) {
+                    BatteryDecision.STOP -> return@post fail("电量响应格式不符 · 未发增强指令")
+                    BatteryDecision.USE -> battery = v!![0].toInt()
+                    BatteryDecision.SKIP -> Unit
+                }
                 complete(g, c, st)
             }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            val v = c.value?.clone() ?: return
+            changed(g, c, c.value?.clone() ?: return)
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) =
+            changed(g, c, value.clone())
+
+        private fun changed(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray) {
+            val received = SystemClock.elapsedRealtime()
             handler.post {
-                if (!ready || !current(g) || subscribed.none { it === c } || v.size != 1) return@post
+                if (!ready || !current(g) || subscribed.none { it === c }) return@post
+                if (c === com) {
+                    if (oppo && buzzObservation.observe(received, v)) setStatus(connectedText())
+                    return@post
+                }
+                if (v.size != 1) return@post
                 val value = v[0].toInt()
                 when (c.uuid) {
                     PenProtocol.BUTTON -> if (value == 1) onButton()
@@ -512,7 +545,7 @@ class PenService : Service() {
         setStatus(connectedText())
     }
 
-    private fun connectedText(): String = (if (oppo) "OPPO · 增强已开启 · ${hid.diagnostic} · $androidNodes · " else "") + when {
+    private fun connectedText(): String = (if (oppo) "OPPO · 增强已开启 · ${buzzObservation.label()}${hid.diagnostic} · $androidNodes · " else "") + when {
         battery < 0 -> getString(R.string.status_connected)
         onCharger -> getString(R.string.status_battery_charger, battery)
         else -> getString(R.string.status_battery, battery)
@@ -588,7 +621,7 @@ class PenService : Service() {
         }
     }
 
-    private fun write(value: ByteArray) {
+    private fun write(value: ByteArray, test: Boolean = false) {
         if (!ready) return
         queue {
             val c = com
@@ -597,11 +630,17 @@ class PenService : Service() {
                 done()
                 return@queue
             }
-            EventLog.add(EventLog.Source.PEN, "→ ${value.toHex()}", PenEvents.outgoing(value))
             c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             c.value = value
             pending = c
-            if (!current(g) || !PenPolicy.safe(value) || !g.writeCharacteristic(c)) fail()
+            if (!current(g) || !PenPolicy.safe(value)) return@queue fail()
+            val started = SystemClock.elapsedRealtime()
+            if (!g.writeCharacteristic(c)) return@queue fail()
+            if (oppo && test && value.contentEquals(PenProtocol.buzz())) {
+                buzzObservation.start(started)
+                setStatus(connectedText())
+            }
+            EventLog.add(EventLog.Source.PEN, "→ ${value.toHex()}", PenEvents.outgoing(value))
         }
     }
 

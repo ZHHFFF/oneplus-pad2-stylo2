@@ -142,10 +142,7 @@ class StylusBridge(
         while (!stopped) {
             try {
                 keysFifo.bufferedReader().use { r ->
-                    while (true) {
-                        val parts = (r.readLine() ?: break).trim().split(Regex("\\s+"))
-                        if (parts.size == 2) onPenKey(parts[0], parts[1])
-                    }
+                    readHelperLines(r, { stopped }, onPenKey)
                 }
             } catch (e: IOException) {
                 Log.w(PenService.TAG, "pen keys pipe: $e")

@@ -13,8 +13,8 @@ android {
         minSdk = 31
         // 28: legacy Bluetooth permissions, no runtime BLUETOOTH_CONNECT prompt
         targetSdk = 28
-        versionCode = 27
-        versionName = "0.26-oppo2"
+        versionCode = 28
+        versionName = "0.26-oppo3"
     }
 
     signingConfigs {
